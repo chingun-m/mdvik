@@ -25,8 +25,8 @@ NOTE_MAP = {
 }
 
 # Tune these to your hands
-PINCH_ON = 0.42        # below this, a note triggers
-PINCH_OFF = 0.55       # above this, the pinch releases
+PINCH_ON = 0.38      # below this, a note triggers
+PINCH_OFF = 0.52       # above this, the pinch releases
 SWITCH_MARGIN = 0.08   # how much closer another finger must be to take over
 LOST_FRAMES = 4        # tolerate brief tracking dropouts
 
@@ -52,9 +52,9 @@ class Camera:
     def __init__(self):
         self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        self.cap.set(cv2.CAP_PROP_FPS, 60)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 480)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
+        self.cap.set(cv2.CAP_PROP_FPS, 30)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.frame = None
         self.running = self.cap.isOpened()
@@ -94,32 +94,91 @@ class Hand:
         self.active = None
         self.missing = 0
 
+        # EMA smoothing
+        self.smoothed = {}
+
+        # Require consecutive frames before triggering
+        self.candidate = None
+        self.candidate_frames = 0
+
     def lost(self):
         self.missing += 1
+
         if self.missing >= LOST_FRAMES:
             self.active = None
+            self.candidate = None
+            self.candidate_frames = 0
+            self.smoothed.clear()
 
     def update(self, points):
-        """Returns the finger that was just pinched, or None."""
         self.missing = 0
+
         size = distance(points[0], points[9])
-        if size == 0:
+
+        if size < 0.001:
             return None
 
-        ratios = {f: distance(points[4], points[i]) / size for f, i in FINGER_TIPS.items()}
+        raw = {
+            f: distance(points[4], points[i]) / size
+            for f, i in FINGER_TIPS.items()
+        }
+
+        # Smooth landmark movement
+        alpha = 0.45
+
+        for finger, value in raw.items():
+            if finger not in self.smoothed:
+                self.smoothed[finger] = value
+            else:
+                self.smoothed[finger] = (
+                    alpha * value
+                    + (1 - alpha) * self.smoothed[finger]
+                )
+
+        ratios = self.smoothed
         closest = min(ratios, key=ratios.get)
 
-        if self.active:
-            if ratios[self.active] > PINCH_OFF:
+        # Handle an already-held note
+        if self.active is not None:
+
+            # Still holding the same finger
+            if ratios[self.active] <= PINCH_OFF:
+
+                # Another finger must be noticeably closer
+                if (
+                    closest != self.active
+                    and ratios[closest] + SWITCH_MARGIN < ratios[self.active]
+                ):
+                    pass
+                else:
+                    self.candidate = None
+                    self.candidate_frames = 0
+                    return None
+
+            else:
                 self.active = None
-            elif ratios[self.active] - ratios[closest] < SWITCH_MARGIN:
-                return None  # still holding the same finger
 
-        if ratios[closest] < PINCH_ON and closest != self.active:
-            self.active = closest
-            return closest
+        # Check whether a new pinch is happening
+        if ratios[closest] < PINCH_ON:
+
+            if self.candidate == closest:
+                self.candidate_frames += 1
+            else:
+                self.candidate = closest
+                self.candidate_frames = 1
+
+            # Two consecutive frames confirm the pinch
+            if self.candidate_frames >= 2:
+                self.active = closest
+                self.candidate = None
+                self.candidate_frames = 0
+                return closest
+
+        else:
+            self.candidate = None
+            self.candidate_frames = 0
+
         return None
-
 
 def main():
     try:
@@ -195,4 +254,5 @@ def main():
 
 
 if __name__ == "__main__":
+    cv2.setNumThreads(2)
     main()
