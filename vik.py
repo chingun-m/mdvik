@@ -12,6 +12,7 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 FINGER_TIPS = {"index": 8, "middle": 12, "ring": 16, "pinky": 20}
+FINGER_MCPS = {"index": 5, "middle": 9, "ring": 13, "pinky": 17}
 
 NOTE_MAP = {
     ("Left", "pinky"): ("C4", 261.63),
@@ -24,11 +25,13 @@ NOTE_MAP = {
     ("Right", "pinky"): ("C5", 523.25),
 }
 
-# Tune these to your hands
-PINCH_ON = 0.38      # below this, a note triggers
-PINCH_OFF = 0.52       # above this, the pinch releases
-SWITCH_MARGIN = 0.08   # how much closer another finger must be to take over
-LOST_FRAMES = 4        # tolerate brief tracking dropouts
+# Tune these to your hands (2.5D palm-normalized ratios)
+PINCH_ON = 0.34
+PINCH_OFF = 0.46
+SWITCH_MARGIN = 0.09
+CONFIRM_FRAMES = 2
+RETRIGGER_COOLDOWN = 0.14  # seconds before the same finger can re-fire after release
+LOST_FRAMES = 4            # tolerate brief tracking dropouts
 
 SAMPLE_RATE = 44100
 
@@ -84,82 +87,110 @@ class Camera:
         self.cap.release()
 
 
-def distance(a, b):
-    return math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+def distance(a, b, z_weight=0.35):
+    dx = a.x - b.x
+    dy = a.y - b.y
+    dz = (a.z - b.z) * z_weight
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def palm_scale(points):
+    wrist_to_mid = distance(points[0], points[9], z_weight=0.5)
+    index_to_pinky = distance(points[5], points[17], z_weight=0.5)
+    return max(wrist_to_mid, index_to_pinky * 1.15, 1e-4)
 
 
 class Hand:
     def __init__(self, side):
         self.side = side
         self.active = None
+        self.pinched = {f: False for f in FINGER_TIPS}
         self.missing = 0
-
-        # EMA smoothing
         self.smoothed = {}
-
-        # Require consecutive frames before triggering
+        self.ratios = {}
         self.candidate = None
         self.candidate_frames = 0
+        self.last_release_time = {f: 0.0 for f in FINGER_TIPS}
 
     def lost(self):
         self.missing += 1
-
         if self.missing >= LOST_FRAMES:
             self.active = None
+            self.pinched = {f: False for f in FINGER_TIPS}
             self.candidate = None
             self.candidate_frames = 0
             self.smoothed.clear()
+            self.ratios.clear()
 
-    def update(self, points):
+    def update(self, points, now=None):
+        if now is None:
+            now = time.monotonic()
         self.missing = 0
 
-        size = distance(points[0], points[9])
+        scale = palm_scale(points)
+        thumb = points[4]
 
-        if size < 0.001:
+        raw = {}
+        for finger, tip_idx in FINGER_TIPS.items():
+            mcp_idx = FINGER_MCPS[finger]
+            tip_to_thumb = distance(points[tip_idx], thumb) / scale
+            tip_to_mcp = distance(points[tip_idx], points[mcp_idx]) / scale
+            fist_penalty = max(0.0, 0.42 - tip_to_mcp) * 0.45
+            raw[finger] = tip_to_thumb + fist_penalty
+
+        alpha = 0.55
+        for finger, value in raw.items():
+            prev = self.smoothed.get(finger, value)
+            self.smoothed[finger] = alpha * value + (1.0 - alpha) * prev
+
+        self.ratios = self.smoothed
+
+        # Reject whole-hand fist: if 3+ fingers are simultaneously below PINCH_OFF, mute triggers
+        collapsed_count = sum(1 for v in self.ratios.values() if v < PINCH_OFF)
+        if collapsed_count >= 3:
+            for f in self.pinched:
+                if self.pinched[f]:
+                    self.last_release_time[f] = now
+                self.pinched[f] = False
+            self.active = None
+            self.candidate = None
+            self.candidate_frames = 0
             return None
 
-        raw = {
-            f: distance(points[4], points[i]) / size
-            for f, i in FINGER_TIPS.items()
-        }
-
-        # Smooth landmark movement
-        alpha = 0.45
-
-        for finger, value in raw.items():
-            if finger not in self.smoothed:
-                self.smoothed[finger] = value
+        # Update per-finger hysteresis states
+        for finger, ratio in self.ratios.items():
+            if self.pinched[finger]:
+                if ratio > PINCH_OFF:
+                    self.pinched[finger] = False
+                    self.last_release_time[finger] = now
             else:
-                self.smoothed[finger] = (
-                    alpha * value
-                    + (1 - alpha) * self.smoothed[finger]
-                )
+                if ratio < PINCH_ON:
+                    self.pinched[finger] = True
 
-        ratios = self.smoothed
-        closest = min(ratios, key=ratios.get)
+        # Release active note if it unpinched
+        if self.active is not None and not self.pinched[self.active]:
+            self.active = None
 
-        # Handle an already-held note
-        if self.active is not None:
+        closest = min(self.ratios, key=self.ratios.get)
+        closest_ratio = self.ratios[closest]
 
-            # Still holding the same finger
-            if ratios[self.active] <= PINCH_OFF:
+        # Allow switching to a clearly closer pinched finger
+        if self.active is not None and closest != self.active:
+            if (
+                self.pinched[closest]
+                and closest_ratio + SWITCH_MARGIN < self.ratios[self.active]
+                and (now - self.last_release_time[closest]) >= RETRIGGER_COOLDOWN
+            ):
+                self.active = closest
+                self.candidate = None
+                self.candidate_frames = 0
+                return closest
+            return None
 
-                # Another finger must be noticeably closer
-                if (
-                    closest != self.active
-                    and ratios[closest] + SWITCH_MARGIN < ratios[self.active]
-                ):
-                    pass
-                else:
-                    self.candidate = None
-                    self.candidate_frames = 0
-                    return None
-
-            else:
-                self.active = None
-
-        # Check whether a new pinch is happening
-        if ratios[closest] < PINCH_ON:
+        # Trigger a new note if confirmed across consecutive frames
+        if self.active is None and self.pinched[closest]:
+            if (now - self.last_release_time[closest]) < RETRIGGER_COOLDOWN:
+                return None
 
             if self.candidate == closest:
                 self.candidate_frames += 1
@@ -167,18 +198,56 @@ class Hand:
                 self.candidate = closest
                 self.candidate_frames = 1
 
-            # Two consecutive frames confirm the pinch
-            if self.candidate_frames >= 2:
+            if self.candidate_frames >= CONFIRM_FRAMES:
                 self.active = closest
                 self.candidate = None
                 self.candidate_frames = 0
                 return closest
-
         else:
             self.candidate = None
             self.candidate_frames = 0
 
         return None
+
+
+def draw_hand_overlay(frame, img_landmarks, hand):
+    h, w = frame.shape[:2]
+    to_px = lambda lm: (int(lm.x * w), int(lm.y * h))
+
+    thumb_px = to_px(img_landmarks[4])
+    cv2.circle(frame, thumb_px, 8, (0, 220, 255), -1)
+    cv2.circle(frame, thumb_px, 11, (255, 255, 255), 1)
+
+    for finger, tip_idx in FINGER_TIPS.items():
+        tip_px = to_px(img_landmarks[tip_idx])
+        is_active = hand.active == finger
+        is_pinched = hand.pinched.get(finger, False)
+        ratio = hand.ratios.get(finger)
+
+        line_color = (0, 255, 140) if is_pinched else (180, 180, 180)
+        cv2.line(frame, thumb_px, tip_px, line_color, 2 if is_active else 1)
+
+        if is_active:
+            fill = (255, 0, 220)
+        elif is_pinched:
+            fill = (0, 255, 120)
+        else:
+            fill = (40, 40, 40)
+
+        cv2.circle(frame, tip_px, 7, fill, -1)
+        cv2.circle(frame, tip_px, 10 if is_active else 7, (255, 255, 255), 1)
+
+        if ratio is not None:
+            cv2.putText(
+                frame,
+                f"{finger[0].upper()}:{ratio:.2f}",
+                (tip_px[0] + 8, tip_px[1] - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (255, 255, 255),
+                1,
+            )
+
 
 def main():
     try:
@@ -224,26 +293,41 @@ def main():
                 last_ts = max(last_ts + 1, int(time.monotonic() * 1000))
                 result = detector.detect_for_video(image, last_ts)
                 detect_ms = (time.perf_counter() - started) * 1000
+                now = time.monotonic()
 
-                # World landmarks are real 3D distances, unaffected by frame shape
-                seen = {}
-                for points, handedness in zip(result.hand_world_landmarks, result.handedness):
+                seen_world = {}
+                seen_img = {}
+                for world_pts, img_pts, handedness in zip(
+                    result.hand_world_landmarks,
+                    result.hand_landmarks,
+                    result.handedness,
+                ):
                     side, score = handedness[0].category_name, handedness[0].score
-                    if score >= 0.6 and score > seen.get(side, (0, None))[0]:
-                        seen[side] = (score, points)
+                    if score >= 0.6 and score > seen_world.get(side, (0, None))[0]:
+                        seen_world[side] = (score, world_pts)
+                        seen_img[side] = img_pts
 
                 for side, hand in hands.items():
-                    if side not in seen:
+                    if side not in seen_world:
                         hand.lost()
                         continue
-                    finger = hand.update(seen[side][1])
+                    finger = hand.update(seen_world[side][1], now=now)
                     if finger:
                         sounds[(side, finger)].play()
                         label = f"{side} {finger}: {NOTE_MAP[(side, finger)][0]}"
+                    draw_hand_overlay(frame, seen_img[side], hand)
 
+                h, _ = frame.shape[:2]
                 cv2.putText(frame, label, (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 180), 2)
-                cv2.putText(frame, f"detect {detect_ms:.0f} ms", (20, 460),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+                cv2.putText(
+                    frame,
+                    f"detect {detect_ms:.0f} ms",
+                    (20, h - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 255, 255),
+                    1,
+                )
                 cv2.imshow("yup", frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
