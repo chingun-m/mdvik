@@ -19,4 +19,4 @@ def _patched_vc(index=0, api=cv2.CAP_ANY, *args, **kwargs):
 
 cv2.VideoCapture = _patched_vc
 
-runpy.run_path("vik.py", run_name="__main__")
+runpy.run_path("air_cursor.py", run_name="__main__")
